@@ -111,6 +111,8 @@ conditional_put = "redis://localhost:6379"
 
 This is required for object stores that return success instead of an error when a put-if-not-exists operation targets an existing object.
 
+Redis holds a lock per object being written and, until the object store confirms the write, a copy of the object (a few manifests at most). If a write is interrupted, the next writer completes it from that copy. Run Redis with `appendonly yes`, `appendfsync always` and `maxmemory-policy noeviction`, so that neither is lost on a restart or evicted. It needs no backup: file data and metadata are kept in the object store.
+
 ### Azure Blob Storage
 
 ```toml
