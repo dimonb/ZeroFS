@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use bytes_utils::SegmentedBuf;
 use futures::{StreamExt, TryStreamExt};
 use slatedb::object_store::{
@@ -19,6 +19,7 @@ use slatedb::object_store::{
 
 use crate::frame_codec::{Compressed, FrameCodec};
 use crate::fs::inode::InodeId;
+use crate::object_store_prefetch::RefetchRange;
 use crate::segment::{
     DirEntry, FOOTER_LEN, FrameLoc, LEN_PREFIX, MAX_SEGMENT_OBJECT_BYTES, Segid, SegmentBuilder,
     SegmentError, seal_compressed_batch,
@@ -180,37 +181,72 @@ impl SegmentStore {
         first_frame: u32,
         slots: &[(InodeId, u64)],
     ) -> Result<Vec<Bytes>> {
-        let region = self.read_run_chunks(segid, byte_offset, byte_len).await?;
-        let frames = crate::segment::read_frames_from_chunks(
-            &self.codec,
-            region,
-            segid,
-            first_frame,
-            slots,
-        )?;
+        let frames = self
+            .read_and_decode(segid, byte_offset, byte_len, |region| {
+                crate::segment::read_frames_from_chunks(
+                    &self.codec,
+                    region,
+                    segid,
+                    first_frame,
+                    slots,
+                )
+            })
+            .await?;
         Ok(frames.into_iter().map(Bytes::from).collect())
     }
 
     pub(crate) async fn prefetch_run(&self, segid: Segid, offset: u64, len: u32) -> Result<()> {
-        self.read_run_chunks(segid, offset, len).await?;
+        self.read_run_chunks(segid, offset, len, false).await?;
         Ok(())
     }
 
+    /// Fetch a frame run and decode it, refetching once from the backend if it
+    /// does not decode. A reply corrupted in transit is cached on its length
+    /// alone, so without the refetch these frames fail until it is evicted.
+    async fn read_and_decode<T>(
+        &self,
+        segid: Segid,
+        byte_offset: u64,
+        byte_len: u32,
+        decode: impl Fn(SegmentedBuf<Bytes>) -> std::result::Result<T, SegmentError>,
+    ) -> Result<T> {
+        let region = self
+            .read_run_chunks(segid, byte_offset, byte_len, false)
+            .await?;
+        let error = match decode(region) {
+            Ok(decoded) => return Ok(decoded),
+            Err(error) => error,
+        };
+        tracing::warn!(
+            "Frames at {byte_offset}+{byte_len} of {segid:?} failed to decode ({error}); \
+             refetching them from the object store"
+        );
+        let region = self
+            .read_run_chunks(segid, byte_offset, byte_len, true)
+            .await?;
+        Ok(decode(region)?)
+    }
+
+    /// One ranged GET of a frame run's bytes. The parts cache (warmed at seal
+    /// time) absorbs re-reads and read-after-write, unless `refetch` asks for
+    /// the backend's copy.
     async fn read_run_chunks(
         &self,
         segid: Segid,
         offset: u64,
         len: u32,
+        refetch: bool,
     ) -> Result<SegmentedBuf<Bytes>> {
+        let mut options = GetOptions {
+            range: Some(GetRange::Bounded(offset..offset + len as u64)),
+            ..Default::default()
+        };
+        if refetch {
+            options.extensions.insert(RefetchRange);
+        }
         let result = self
             .object_store
-            .get_opts(
-                &Path::from(segid.object_key()),
-                GetOptions {
-                    range: Some(GetRange::Bounded(offset..offset + len as u64)),
-                    ..Default::default()
-                },
-            )
+            .get_opts(&Path::from(segid.object_key()), options)
             .await
             .map_err(|e| SegmentStoreError::ObjectStore(e.to_string()))?;
         let chunks = result
@@ -232,32 +268,17 @@ impl SegmentStore {
         first_frame: u32,
         slots: &[(InodeId, u64)],
     ) -> Result<Vec<Compressed>> {
-        let region = self.read_run_region(segid, byte_offset, byte_len).await?;
-        Ok(crate::segment::read_compressed_frames_from_region(
-            &self.codec,
-            &region,
-            segid,
-            first_frame,
-            slots,
-        )?)
-    }
-
-    /// One ranged GET of a frame run's bytes; the parts cache (warmed at seal
-    /// time) absorbs the re-read and read-after-write cases.
-    async fn read_run_region(
-        &self,
-        segid: Segid,
-        byte_offset: u64,
-        byte_len: u32,
-    ) -> Result<Bytes> {
-        let path = Path::from(segid.object_key());
-        let region = self
-            .object_store
-            .get_range(&path, byte_offset..byte_offset + byte_len as u64)
-            .await
-            .map_err(|e| SegmentStoreError::ObjectStore(e.to_string()))?;
-        self.read_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(region)
+        self.read_and_decode(segid, byte_offset, byte_len, |mut region| {
+            let region = region.copy_to_bytes(region.remaining());
+            crate::segment::read_compressed_frames_from_region(
+                &self.codec,
+                &region,
+                segid,
+                first_frame,
+                slots,
+            )
+        })
+        .await
     }
 }
 

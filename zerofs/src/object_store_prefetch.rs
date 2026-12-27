@@ -34,6 +34,13 @@ type PartId = usize;
 
 type FetchedParts = (PartId, Arc<[Bytes]>);
 
+/// `GetOptions::extensions` marker: read a bounded range from the backend and
+/// replace the cached parts covering it. Parts are cached after only a length
+/// check, so a reader that finds the bytes corrupt must refetch with this, or
+/// it is served the same bytes until the entry leaves the cache.
+#[derive(Clone, Copy, Debug)]
+pub struct RefetchRange;
+
 /// One window GET shared by readers of any part in the window.
 type SharedFetch = Shared<BoxFuture<'static, Result<FetchedParts, Arc<object_store::Error>>>>;
 
@@ -434,6 +441,12 @@ impl PrefetchingObjectStore {
             });
         }
 
+        if opts.extensions.get::<RefetchRange>().is_some()
+            && let Some(GetRange::Bounded(range)) = &opts.range
+        {
+            return self.refetch_range(location, range.clone()).await;
+        }
+
         let access_offset = self.range_start_offset(&opts.range);
         // Offset/Suffix/None request lengths aren't known until the head is; track
         // them as point accesses.
@@ -489,6 +502,57 @@ impl PrefetchingObjectStore {
             attributes,
             extensions: Default::default(),
             payload: GetResultPayload::Stream(result_stream),
+        })
+    }
+
+    /// Serve `range` from one GET of its own, neither reading the cache nor
+    /// joining an in-flight fetch: both may hold the bytes being replaced.
+    async fn refetch_range(
+        &self,
+        location: &Path,
+        range: Range<u64>,
+    ) -> object_store::Result<GetResult> {
+        let aligned = self.align_range(&range, self.part_size_bytes);
+        let first_part = usize::try_from(aligned.start / self.part_size_bytes as u64)
+            .expect("part id exceeds usize");
+        let result = self
+            .inner
+            .get_opts(
+                location,
+                GetOptions {
+                    range: Some(GetRange::Bounded(aligned)),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let meta = result.meta.clone();
+        let attributes = result.attributes.clone();
+        let range = self.canonicalize_range(Some(GetRange::Bounded(range)), meta.size)?;
+        let parts = Self::collect_parts(result.into_stream(), self.part_size_bytes, 0).await?;
+
+        for (i, bytes) in parts.iter().enumerate() {
+            let key = PartKey::new(location, first_part + i);
+            // Also drops the disk-tier copy, which an insert alone leaves
+            // behind until the new entry is flushed over it.
+            self.parts.remove(&key);
+            self.parts.insert(key, bytes.clone());
+        }
+
+        let chunks: Vec<_> = self
+            .split_range_into_parts(range.clone())
+            .into_iter()
+            .map(|(part_id, range_in_part)| {
+                let part = parts.get(part_id - first_part).cloned().unwrap_or_default();
+                let end = range_in_part.end.min(part.len());
+                Ok(part.slice(range_in_part.start.min(end)..end))
+            })
+            .collect();
+        Ok(GetResult {
+            meta,
+            range,
+            attributes,
+            extensions: Default::default(),
+            payload: GetResultPayload::Stream(stream::iter(chunks).boxed()),
         })
     }
 
@@ -1629,6 +1693,87 @@ mod tests {
                 .expect("part cached by warm_object");
             assert_eq!(entry.value().as_ref(), &body[range]);
         }
+    }
+
+    fn get_range_opts(range: Range<u64>, refetch: bool) -> GetOptions {
+        let mut opts = GetOptions {
+            range: Some(GetRange::Bounded(range)),
+            ..Default::default()
+        };
+        if refetch {
+            opts.extensions.insert(RefetchRange);
+        }
+        opts
+    }
+
+    #[tokio::test]
+    async fn refetch_replaces_only_the_covered_parts() {
+        let (store, inner, _dir) = make_store(1024, MEM, DISK).await;
+        let path = Path::from("segments/3b/seg");
+        // 3.5 parts, so the refetch also covers the short tail.
+        let body: Vec<u8> = (0..3584u32).map(|i| (i % 251) as u8).collect();
+        inner.put(&path, body.clone().into()).await.unwrap();
+        store.write_through(&path, vec![0xff; body.len()].into());
+
+        let read = |range: Range<u64>, refetch| {
+            let (store, path) = (&store, &path);
+            async move {
+                let result = store
+                    .get_opts(path, get_range_opts(range, refetch))
+                    .await
+                    .unwrap();
+                result.bytes().await.unwrap()
+            }
+        };
+
+        assert_eq!(read(1500..3584, false).await, vec![0xff; 2084]);
+        assert_eq!(read(1500..3584, true).await, body[1500..3584]);
+        // Cached now, whole parts included.
+        assert_eq!(read(1024..3584, false).await, body[1024..3584]);
+        assert_eq!(read(0..1024, false).await, vec![0xff; 1024]);
+    }
+
+    #[tokio::test]
+    async fn segment_reads_recover_from_corrupt_cached_parts() {
+        let (store, _inner, _dir) = make_store(1024, MEM, DISK).await;
+        let store = Arc::new(store);
+        let codec = crate::frame_codec::FrameCodec::try_new(
+            &[5u8; 32],
+            crate::segment::SEGMENT_INFO,
+            crate::config::CompressionConfig::Zstd(3),
+        )
+        .unwrap();
+        let segments = crate::segment_store::SegmentStore::new(store.clone(), codec, 1);
+        let mut seed = 1u32;
+        let data: Bytes = std::iter::repeat_with(|| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        })
+        .take(8192)
+        .collect();
+        let (_, _, loc) = segments.seal(&[(1, 0, data.clone())]).await.unwrap()[0];
+
+        // Right length, wrong bytes: what a reply corrupted in transit leaves.
+        let path = Path::from(loc.segid.object_key());
+        let sealed = store.get(&path).await.unwrap().bytes().await.unwrap();
+        let corrupt = || {
+            let mut bytes = sealed.to_vec();
+            bytes.rotate_left(13);
+            store.write_through(&path, bytes.into());
+        };
+
+        corrupt();
+        assert_eq!(segments.read_extent(loc, 1, 0).await.unwrap(), data);
+        let calls = segments.read_calls();
+        assert_eq!(segments.read_extent(loc, 1, 0).await.unwrap(), data);
+        assert_eq!(segments.read_calls(), calls + 1, "the cache was repaired");
+
+        corrupt();
+        let compressed = segments
+            .read_compressed_run(loc.segid, loc.byte_offset, loc.byte_len, 0, &[(1, 0)])
+            .await
+            .unwrap();
+        assert_eq!(compressed.len(), 1);
     }
 
     #[tokio::test]
