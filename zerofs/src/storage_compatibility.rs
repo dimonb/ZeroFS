@@ -1,6 +1,7 @@
 use futures::StreamExt;
+use futures::future::join_all;
 use object_store::{
-    Error, ObjectStore, ObjectStoreExt, PutMode, PutOptions, UpdateVersion, path::Path,
+    Error, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutResult, UpdateVersion, path::Path,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,6 +10,14 @@ use uuid::Uuid;
 const TEST_FILE_PREFIX: &str = ".zerofs_compatibility_test_";
 const RETRY_MIN_DELAY: Duration = Duration::from_millis(100);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
+
+/// Writers racing for one key in each round of the atomicity probe.
+const RACE_WRITERS: usize = 8;
+
+/// Rounds of the atomicity probe. The first one may run over a single warm
+/// connection, whose writer then finishes before the others have connected; the
+/// later rounds reuse the connections it opened, so their requests overlap.
+const RACE_ROUNDS: usize = 3;
 
 #[derive(Debug)]
 enum ProbeError {
@@ -38,6 +47,8 @@ impl ProbeError {
 /// the SlateDB manifest boundary rely on: both put-if-not-exists
 /// (`PutMode::Create`, `If-None-Match`) and put-if-match (`PutMode::Update`,
 /// `If-Match`). Some S3-compatible providers implement one but not the other, or none at all.
+/// Others check the precondition but not atomically with the write, so both modes are also
+/// raced: exactly one of several concurrent writers may succeed.
 pub async fn check_if_match_support(
     object_store: &Arc<dyn ObjectStore>,
     db_path: &str,
@@ -83,7 +94,89 @@ async fn check_if_match_support_once(
     let test_path = Path::from(db_path).join(format!("{}{}", TEST_FILE_PREFIX, test_id));
     let result = check_test_object(object_store, &test_path).await;
     let _ = object_store.delete(&test_path).await;
-    result
+    result?;
+
+    for round in 0..RACE_ROUNDS {
+        let race_path =
+            Path::from(db_path).join(format!("{TEST_FILE_PREFIX}{test_id}_race_{round}"));
+        let result = check_concurrent_writes(object_store, &race_path).await;
+        let _ = object_store.delete(&race_path).await;
+        result?;
+    }
+    Ok(())
+}
+
+/// Race conditional writes on one key. A provider that evaluates the
+/// precondition and applies the write as separate steps passes every sequential
+/// check, yet lets two writers both commit the same manifest, and the metadata
+/// one of them wrote is silently lost.
+async fn check_concurrent_writes(
+    object_store: &Arc<dyn ObjectStore>,
+    path: &Path,
+) -> Result<(), ProbeError> {
+    let created = race(
+        object_store,
+        path,
+        "PutMode::Create (If-None-Match)",
+        PutMode::Create,
+    )
+    .await?;
+    race(
+        object_store,
+        path,
+        "PutMode::Update (If-Match)",
+        PutMode::Update(created.into()),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Issue the same conditional write from [`RACE_WRITERS`] concurrent writers and
+/// return the result of the only one that may succeed.
+async fn race(
+    object_store: &Arc<dyn ObjectStore>,
+    path: &Path,
+    op: &str,
+    mode: PutMode,
+) -> Result<PutResult, ProbeError> {
+    // Payloads differ per writer: content-derived ETags of equal bodies would
+    // still match after another writer's update.
+    let results = join_all((0..RACE_WRITERS).map(|writer| {
+        object_store.put_opts(
+            path,
+            format!("{op} {writer}").into(),
+            PutOptions::from(mode.clone()),
+        )
+    }))
+    .await;
+
+    let mut winners = Vec::new();
+    let mut failure = None;
+    for result in results {
+        match result {
+            Ok(put) => winners.push(put),
+            Err(Error::AlreadyExists { .. } | Error::Precondition { .. }) => {}
+            Err(error) => failure = Some(error),
+        }
+    }
+
+    // More than one success is conclusive, whatever happened to the rest.
+    if winners.len() > 1 {
+        return Err(ProbeError::Fatal(unsupported(&format!(
+            "{op} is not atomic, {} of {RACE_WRITERS} concurrent writers succeeded where only \
+             one may",
+            winners.len()
+        ))));
+    }
+    if let Some(error) = failure {
+        return Err(classify(&format!("concurrent {op}"), error));
+    }
+    // The winner's response can be lost and its retry rejected by its own write.
+    winners.pop().ok_or_else(|| {
+        ProbeError::Transient(anyhow::anyhow!(
+            "Storage provider rejected all {RACE_WRITERS} concurrent {op} writers"
+        ))
+    })
 }
 
 async fn check_test_object(
@@ -240,6 +333,12 @@ mod tests {
         IgnoreIfMatch,
         FailBeforeApplyOnce,
         FailAfterApplyOnce,
+        /// Checks `If-None-Match` and applies the write in separate steps.
+        RacyCreate,
+        /// Checks `If-Match` and applies the write in separate steps.
+        RacyUpdate,
+        /// Applies the first create, then rejects the client's retry of it.
+        LostCreateResponseOnce,
     }
 
     #[derive(Debug)]
@@ -290,7 +389,34 @@ mod tests {
             }
 
             let is_update = matches!(&opts.mode, PutMode::Update(_));
+            let is_create = matches!(&opts.mode, PutMode::Create);
             match self.behavior {
+                UpdateBehavior::RacyCreate if is_create => {
+                    if self.inner.head(location).await.is_ok() {
+                        return self.inner.put_opts(location, payload, opts).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    opts.mode = PutMode::Overwrite;
+                }
+                UpdateBehavior::RacyUpdate => {
+                    if let PutMode::Update(version) = &opts.mode {
+                        if self.inner.head(location).await?.e_tag != version.e_tag {
+                            return self.inner.put_opts(location, payload, opts).await;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        opts.mode = PutMode::Overwrite;
+                    }
+                }
+                UpdateBehavior::LostCreateResponseOnce if is_create => {
+                    let put = self.inner.put_opts(location, payload, opts).await?;
+                    if self.failed_once.swap(true, Ordering::SeqCst) {
+                        return Ok(put);
+                    }
+                    return Err(Error::AlreadyExists {
+                        path: location.to_string(),
+                        source: "retry of an applied create".into(),
+                    });
+                }
                 UpdateBehavior::IgnoreIfMatch if is_update => {
                     opts.mode = PutMode::Overwrite;
                 }
@@ -404,5 +530,41 @@ mod tests {
     #[tokio::test]
     async fn lost_update_response_restarts_probe_with_fresh_object() {
         assert_transient_update_restarts_probe(UpdateBehavior::FailAfterApplyOnce).await;
+    }
+
+    /// Sequential checks pass on such a store, so only the race can catch it.
+    async fn assert_racy_store_is_rejected(behavior: UpdateBehavior, op: &str) {
+        let store: Arc<dyn ObjectStore> = Arc::new(TestStore::new(behavior));
+        check_test_object(&store, &Path::from("db/sequential"))
+            .await
+            .expect("the sequential checks cannot see the race");
+
+        let err = check_if_match_support(&store, "db")
+            .await
+            .expect_err("a store with non-atomic conditional writes must be rejected")
+            .to_string();
+        assert!(err.contains("not atomic") && err.contains(op), "{err}");
+    }
+
+    #[tokio::test]
+    async fn store_with_racy_create_is_rejected() {
+        assert_racy_store_is_rejected(UpdateBehavior::RacyCreate, "If-None-Match").await;
+    }
+
+    #[tokio::test]
+    async fn store_with_racy_update_is_rejected() {
+        assert_racy_store_is_rejected(UpdateBehavior::RacyUpdate, "If-Match").await;
+    }
+
+    #[tokio::test]
+    async fn race_without_a_visible_winner_restarts_probe() {
+        assert_transient_update_restarts_probe(UpdateBehavior::LostCreateResponseOnce).await;
+    }
+
+    #[tokio::test]
+    async fn probe_leaves_no_objects_behind() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        check_if_match_support(&store, "db").await.unwrap();
+        assert!(store.list(None).next().await.is_none());
     }
 }
