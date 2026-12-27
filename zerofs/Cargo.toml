@@ -177,3 +177,10 @@ required-features = ["failpoints"]
 [[test]]
 name = "dst"
 path = "tests/dst/mod.rs"
+
+# slatedb 0.18.1 plus the fix for slatedb/slatedb#2283.
+[patch.crates-io]
+slatedb = { git = "https://github.com/dimonb/slatedb.git", rev = "4710282b9edbec75bbc47951fea7d30a2adffe3c" }
+slatedb-common = { git = "https://github.com/dimonb/slatedb.git", rev = "4710282b9edbec75bbc47951fea7d30a2adffe3c" }
+slatedb-mirror = { git = "https://github.com/dimonb/slatedb.git", rev = "4710282b9edbec75bbc47951fea7d30a2adffe3c" }
+slatedb-txn-obj = { git = "https://github.com/dimonb/slatedb.git", rev = "4710282b9edbec75bbc47951fea7d30a2adffe3c" }
