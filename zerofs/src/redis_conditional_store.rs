@@ -424,6 +424,10 @@ const DRAFT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// unknown.
 const UNRESOLVED_WRITE_HOLD: Duration = Duration::from_secs(120);
 
+/// How long to wait for Redis. The client's default of 500 ms is too short for
+/// `appendfsync always` on a busy disk.
+const REDIS_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Default lock TTL (safety net for crash recovery).
 const DEFAULT_LOCK_TTL: Duration = Duration::from_secs(300);
 
@@ -478,42 +482,54 @@ impl PutCommit for RedisCommit {
         let draft_key = format!("{}-draft:{path_hex}", self.key_prefix);
         let token = generate_token();
 
-        let mut conn = self
+        let conn = self
             .client
-            .get_multiplexed_async_connection()
+            .get_multiplexed_async_connection_with_config(
+                &redis::AsyncConnectionConfig::new()
+                    .set_connection_timeout(Some(REDIS_TIMEOUT))
+                    .set_response_timeout(Some(REDIS_TIMEOUT)),
+            )
             .await
             .map_err(|e| Error::Generic {
                 store: STORE,
                 source: format!("failed to connect to Redis: {e}").into(),
             })?;
 
+        let mut guard = Box::new(RedisLockGuard {
+            conn,
+            key,
+            draft_key,
+            token,
+        });
         let ttl_ms = self.lock_ttl.as_millis() as u64;
         let acquire_deadline = tokio::time::Instant::now() + self.acquire_timeout;
 
         loop {
-            let result: redis::Value = redis::cmd("SET")
-                .arg(&key)
-                .arg(&token)
+            // The TTL runs from some point after this.
+            let requested_at = tokio::time::Instant::now();
+            let result: redis::RedisResult<redis::Value> = redis::cmd("SET")
+                .arg(&guard.key)
+                .arg(&guard.token)
                 .arg("NX")
                 .arg("PX")
                 .arg(ttl_ms)
-                .query_async(&mut conn)
-                .await
-                .map_err(|e| Error::Generic {
-                    store: STORE,
-                    source: format!("Redis SET error: {e}").into(),
-                })?;
-
-            if matches!(result, redis::Value::Okay) {
-                let deadline = tokio::time::Instant::now()
-                    + self.lock_ttl.saturating_sub(DEADLINE_SAFETY_MARGIN);
-                let guard = Box::new(RedisLockGuard {
-                    conn,
-                    key,
-                    draft_key,
-                    token,
-                });
-                return Ok(CommitLock::new(deadline, guard));
+                .query_async(&mut guard.conn)
+                .await;
+            match result {
+                Ok(redis::Value::Okay) => {
+                    let deadline =
+                        requested_at + self.lock_ttl.saturating_sub(DEADLINE_SAFETY_MARGIN);
+                    return Ok(CommitLock::new(deadline, guard));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    // The lock may be ours with only the reply lost.
+                    guard.release();
+                    return Err(Error::Generic {
+                        store: STORE,
+                        source: format!("Redis SET error: {e}").into(),
+                    });
+                }
             }
 
             if tokio::time::Instant::now() >= acquire_deadline {
