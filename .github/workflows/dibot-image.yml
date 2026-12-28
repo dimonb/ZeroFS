@@ -52,10 +52,19 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      # In Debian, not on the runner: the runner's C compiler emits AVX by default, and the
+      # node this runs on (Xeon E5520, Nehalem) has none.
       - name: Build
-        working-directory: zerofs
-        run: cargo build --release -p zerofs
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src/zerofs rust:1-trixie sh -ec '
+            apt-get update -qq && apt-get install -y -qq cmake libssl-dev pkg-config >/dev/null
+            cargo build --release -p zerofs
+          '
+      - name: Check that it starts on a CPU without AVX
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user >/dev/null
+          mkdir root && docker export "$(docker create debian:trixie-slim)" | tar x -C root
+          qemu-x86_64 -cpu Nehalem -L root zerofs/target/release/zerofs --version
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
