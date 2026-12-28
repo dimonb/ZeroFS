@@ -25,6 +25,8 @@ jobs:
             run: cargo clippy --workspace --all-targets -- -D warnings
           - name: unit
             run: cargo test --no-fail-fast
+          - name: redis
+            run: ZEROFS_TEST_REDIS_URL=redis://127.0.0.1:6379 cargo test --lib redis -- --include-ignored
           - name: failpoints
             run: cargo test --features failpoints --test failpoints
           - name: dst
@@ -39,7 +41,7 @@ jobs:
         with:
           components: clippy
       - run: sudo apt-get update && sudo apt-get install -y redis-server
-        if: matrix.name == 'unit'
+        if: matrix.name == 'redis'
       - run: ${{ matrix.run }}
 
   image:
