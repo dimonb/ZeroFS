@@ -6,7 +6,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl3t64 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY zerofs /usr/local/bin/zerofs
+# zerofs-csi runs `zerofs mount`, so both ship in one image.
+COPY zerofs zerofs-csi /usr/local/bin/
 
 RUN useradd -m -u 1001 zerofs
 USER zerofs

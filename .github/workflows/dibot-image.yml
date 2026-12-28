@@ -58,13 +58,15 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/src" -w /src/zerofs rust:1-trixie sh -ec '
             apt-get update -qq && apt-get install -y -qq cmake libssl-dev pkg-config >/dev/null
-            cargo build --release -p zerofs
+            cargo build --release -p zerofs -p zerofs-csi
           '
       - name: Check that it starts on a CPU without AVX
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user >/dev/null
           mkdir root && docker export "$(docker create debian:trixie-slim)" | tar x -C root
-          qemu-x86_64 -cpu Nehalem -L root zerofs/target/release/zerofs --version
+          for bin in zerofs zerofs-csi; do
+            qemu-x86_64 -cpu Nehalem -L root zerofs/target/release/$bin --version
+          done
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -74,7 +76,7 @@ jobs:
         run: |
           set -euo pipefail
           image="ghcr.io/${GITHUB_REPOSITORY,,}:dibot-${GITHUB_SHA::12}"
-          mkdir ctx && cp zerofs/target/release/zerofs ctx/
+          mkdir ctx && cp zerofs/target/release/zerofs zerofs/target/release/zerofs-csi ctx/
           docker build -f Dockerfile.dibot \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
