@@ -1,0 +1,14 @@
+FROM debian:trixie-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    fuse3 \
+    libssl3t64 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY zerofs /usr/local/bin/zerofs
+
+RUN useradd -m -u 1001 zerofs
+USER zerofs
+
+ENTRYPOINT ["zerofs"]

@@ -1,0 +1,73 @@
+name: dibot image
+
+# Builds the `dibot` branch from source: docker.yml packages upstream's released
+# binaries, which do not hold this fork's changes.
+on:
+  push:
+    branches: [dibot]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: clippy
+            run: cargo clippy --workspace --all-targets -- -D warnings
+          - name: unit
+            run: cargo test --no-fail-fast
+          - name: failpoints
+            run: cargo test --features failpoints --test failpoints
+          - name: dst
+            run: RUSTFLAGS="--cfg dst --cfg tokio_unstable --cfg io_uring_skip_arch_check" cargo test --test dst
+    name: ${{ matrix.name }}
+    defaults:
+      run:
+        working-directory: zerofs
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: sudo apt-get update && sudo apt-get install -y redis-server
+        if: matrix.name == 'unit'
+      - run: ${{ matrix.run }}
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        working-directory: zerofs
+        run: cargo build --release -p zerofs
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push the image
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:dibot-${GITHUB_SHA::12}"
+          mkdir ctx && cp zerofs/target/release/zerofs ctx/
+          docker build -f Dockerfile.dibot \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            -t "$image" ctx
+          docker run --rm "$image" --version
+          docker push "$image"
+          echo "$image" >> "$GITHUB_STEP_SUMMARY"
