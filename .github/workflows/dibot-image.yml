@@ -1,16 +1,20 @@
 name: dibot image
 
 # Builds the `dibot` branch from source: docker.yml packages upstream's released
-# binaries, which do not hold this fork's changes.
+# binaries, which do not hold this fork's changes. A pull request runs everything but
+# the push. A published tag is deployed on its own: Renovate in dimonb/k8s-dibot picks up
+# the highest run number, so nothing may be published before every check has passed.
 on:
   push:
+    branches: [dibot]
+  pull_request:
     branches: [dibot]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -40,6 +44,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: zerofs
+          key: ${{ matrix.name }}
+          save-if: ${{ github.event_name == 'push' }}
       - run: sudo apt-get update && sudo apt-get install -y redis-server
         if: matrix.name == 'redis'
       - run: ${{ matrix.run }}
@@ -47,9 +56,6 @@ jobs:
   image:
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    permissions:
-      contents: read
-      packages: write
     steps:
       - uses: actions/checkout@v7
       # In Debian, not on the runner: the runner's C compiler emits AVX by default, and the
@@ -67,20 +73,49 @@ jobs:
           for bin in zerofs zerofs-csi; do
             qemu-x86_64 -cpu Nehalem -L root zerofs/target/release/$bin --version
           done
+      - name: Build the image
+        run: |
+          mkdir ctx && cp zerofs/target/release/zerofs zerofs/target/release/zerofs-csi ctx/
+          docker build -f Dockerfile.dibot \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            -t zerofs:ci ctx
+      - name: Smoke test
+        run: scripts/dibot-smoke.sh zerofs:ci
+      - name: Save the image
+        if: github.event_name == 'push'
+        run: docker save zerofs:ci | zstd -T0 -o image.tar.zst
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push'
+        with:
+          name: image
+          path: image.tar.zst
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    needs: [test, image]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: image
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push the image
+      # The run number orders the tags: Renovate cannot order bare commit ids.
+      - name: Push the image
         run: |
           set -euo pipefail
-          image="ghcr.io/${GITHUB_REPOSITORY,,}:dibot-${GITHUB_SHA::12}"
-          mkdir ctx && cp zerofs/target/release/zerofs zerofs/target/release/zerofs-csi ctx/
-          docker build -f Dockerfile.dibot \
-            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            -t "$image" ctx
-          docker run --rm "$image" --version
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:dibot-${GITHUB_RUN_NUMBER}-${GITHUB_SHA::12}"
+          zstd -dc image.tar.zst | docker load
+          docker tag zerofs:ci "$image"
           docker push "$image"
           echo "$image" >> "$GITHUB_STEP_SUMMARY"
