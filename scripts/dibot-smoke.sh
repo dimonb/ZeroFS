@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Runs the given image the way the cluster does: a server, and a FUSE client that must see
-# its files again after the server restarts. Storage is a local directory instead of B2.
+# its files again after the server restarts. Storage is SeaweedFS instead of B2, with Redis for
+# the conditional writes as in the cluster.
 set -euo pipefail
 image=$1
+redis=ecr-public.aws.com/docker/library/redis:8.6.4-alpine
+seaweedfs=chrislusf/seaweedfs:4.47
 work=$(mktemp -d)
-mkdir "$work/data" "$work/cache"
-chmod 777 "$work/data" "$work/cache"
+mkdir "$work/cache"
+chmod 777 "$work/cache"
 cat > "$work/zerofs.toml" <<'EOF'
 [cache]
 dir = "/cache"
@@ -13,8 +16,16 @@ disk_size_gb = 1.0
 memory_size_gb = 0.25
 
 [storage]
-url = "file:///data"
+url = "s3://smoke/pilot"
 encryption_password = "smoke-test"
+
+[aws]
+access_key_id = "smoke"
+secret_access_key = "smoke"
+region = "us-east-1"
+endpoint = "http://zfs-s3:9000"
+allow_http = "true"
+conditional_put = "redis://zfs-redis:6379"
 
 [servers.ninep]
 addresses = ["0.0.0.0:5564"]
@@ -32,7 +43,7 @@ cleanup() {
     docker logs zfs-server 2>&1 | tail -50
     docker logs zfs-client 2>&1 | tail -50
   fi
-  docker rm -f zfs-client zfs-server >/dev/null 2>&1 || true
+  docker rm -f zfs-client zfs-server zfs-redis zfs-s3 >/dev/null 2>&1 || true
   docker network rm zfs-smoke >/dev/null 2>&1 || true
   exit "$code"
 }
@@ -46,13 +57,19 @@ wait_for() {
   echo "timed out waiting for: $1" >&2
   return 1
 }
+bucket_ready() {
+  docker exec zfs-s3 curl -fsSI -m 2 --aws-sigv4 aws:amz:us-east-1:s3 --user smoke:smoke     http://127.0.0.1:9000/smoke
+}
 metrics() { curl -fsS -m 5 http://127.0.0.1:9091/metrics; }
 mounted() { docker exec zfs-client grep -q ' /mnt fuse' /proc/mounts; }
 has_labels() { local out; out=$(metrics) && [[ $out == *'lsm_object_store_request_count{'*'op="put"'* ]]; }
 
 docker network create zfs-smoke >/dev/null
+docker run -d --name zfs-redis --network zfs-smoke "$redis" >/dev/null
+docker run -d --name zfs-s3 --network zfs-smoke   -e AWS_ACCESS_KEY_ID=smoke -e AWS_SECRET_ACCESS_KEY=smoke   "$seaweedfs" mini -dir=/data -ip=127.0.0.1 -ip.bind=0.0.0.0 -s3.port=9000   -admin.ui=false -webdav=false -s3.port.iceberg=0 -s3.port.lance=0   -master.volumeSizeLimitMB=128 -bucket=smoke >/dev/null
+wait_for "the bucket" bucket_ready
 docker run -d --name zfs-server --network zfs-smoke -p 127.0.0.1:9091:9091 \
-  -v "$work/zerofs.toml:/etc/zerofs.toml:ro" -v "$work/data:/data" -v "$work/cache:/cache" \
+  -v "$work/zerofs.toml:/etc/zerofs.toml:ro" -v "$work/cache:/cache" \
   "$image" run --config /etc/zerofs.toml >/dev/null
 wait_for "metrics" metrics
 docker run -d --name zfs-client --network zfs-smoke --privileged --user 0 \
