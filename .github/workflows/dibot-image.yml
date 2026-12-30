@@ -9,6 +9,8 @@ on:
     branches: [dibot]
   pull_request:
     branches: [dibot]
+  # A rebuild without a commit, for example to pick up security updates of the base image.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -48,7 +50,7 @@ jobs:
         with:
           workspaces: zerofs
           key: ${{ matrix.name }}
-          save-if: ${{ github.event_name == 'push' }}
+          save-if: ${{ github.event_name != 'pull_request' }}
       - run: sudo apt-get update && sudo apt-get install -y redis-server
         if: matrix.name == 'redis'
       - run: ${{ matrix.run }}
@@ -83,10 +85,10 @@ jobs:
       - name: Smoke test
         run: scripts/dibot-smoke.sh zerofs:ci
       - name: Save the image
-        if: github.event_name == 'push'
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/dibot'
         run: docker save zerofs:ci | zstd -T0 -o image.tar.zst
       - uses: actions/upload-artifact@v7
-        if: github.event_name == 'push'
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/dibot'
         with:
           name: image
           path: image.tar.zst
@@ -95,7 +97,7 @@ jobs:
 
   publish:
     needs: [test, image]
-    if: github.event_name == 'push'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/dibot'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
