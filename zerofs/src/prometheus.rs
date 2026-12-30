@@ -3,7 +3,7 @@ use crate::dedup::DedupCache;
 use crate::fs::metrics::{FileSystemStats, SegmentReclaimStats};
 use crate::fs::stats::FileSystemGlobalStats;
 use crate::task::spawn_named;
-use metrics::{counter, gauge};
+use metrics::{Label, counter, gauge};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use slatedb_common::metrics::{DefaultMetricsRecorder, MetricValue};
 use std::net::SocketAddr;
@@ -238,18 +238,25 @@ fn collect_lsm_stats(recorder: &DefaultMetricsRecorder) {
     let snapshot = recorder.snapshot();
     for metric in snapshot.all() {
         let prom_name = lsm_export_name(&metric.name);
+        // The engine registers one metric per label set under a shared name, so
+        // without the labels they would all write to the same series.
+        let labels: Vec<Label> = metric
+            .labels
+            .iter()
+            .map(|(key, value)| Label::new(key.clone(), value.clone()))
+            .collect();
         match &metric.value {
             MetricValue::Counter(v) => {
-                counter!(prom_name).absolute(*v);
+                counter!(prom_name, labels).absolute(*v);
             }
             MetricValue::Gauge(v) => {
-                gauge!(prom_name).set(*v as f64);
+                gauge!(prom_name, labels).set(*v as f64);
             }
             MetricValue::UpDownCounter(v) => {
-                gauge!(prom_name).set(*v as f64);
+                gauge!(prom_name, labels).set(*v as f64);
             }
             MetricValue::Histogram { sum, .. } => {
-                gauge!(prom_name).set(*sum);
+                gauge!(prom_name, labels).set(*sum);
             }
         }
     }
@@ -258,6 +265,7 @@ fn collect_lsm_stats(recorder: &DefaultMetricsRecorder) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use slatedb_common::metrics::MetricsRecorder;
 
     #[test]
     fn segment_footprint_export_derives_reclaimable_bytes() {
@@ -283,5 +291,24 @@ mod tests {
         // A name without the engine prefix still exports under lsm_: the
         // recorder holds only metadata-engine metrics.
         assert_eq!(lsm_export_name("some.other.stat"), "lsm_some_other_stat");
+    }
+
+    #[test]
+    fn engine_metrics_keep_their_labels() {
+        let engine = DefaultMetricsRecorder::new();
+        let name = "slatedb.object_store.error_count";
+        engine
+            .register_counter(name, "", &[("op", "get")])
+            .increment(7);
+        engine
+            .register_counter(name, "", &[("op", "put")])
+            .increment(2);
+
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || collect_lsm_stats(&engine));
+        let output = handle.render();
+        assert!(output.contains("lsm_object_store_error_count{op=\"get\"} 7\n"));
+        assert!(output.contains("lsm_object_store_error_count{op=\"put\"} 2\n"));
     }
 }

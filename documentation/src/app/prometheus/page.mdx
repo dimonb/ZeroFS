@@ -144,6 +144,8 @@ Common metadata metrics include:
 | `lsm_compactor_bytes_compacted` | counter | Total bytes processed by compaction |
 | `lsm_compactor_running_compactions` | gauge | Number of active compaction tasks |
 | `lsm_compactor_total_bytes_being_compacted` | gauge | Bytes currently being compacted |
+| `lsm_object_store_request_count` | counter | Object store requests of the metadata LSM, by `component`, `store_type`, `op` and `api` |
+| `lsm_object_store_error_count` | counter | The same requests that did not succeed. `op="get"` grows on an idle server: polling for a manifest that does not exist yet counts as an error |
 
 Compaction metrics cover metadata compaction only. Segment objects holding file data are not part of the LSM and are never rewritten by it.
 
